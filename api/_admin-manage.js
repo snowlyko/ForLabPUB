@@ -1,5 +1,15 @@
 import { validateMasterKey, testFolderPermissions } from './_drive.js'
 import { getAllUsers, updateUserPin, deleteUser } from './_db.js'
+import {
+  getClientIp,
+  checkRateLimit,
+  recordFailedAttempt,
+  clearRateLimit,
+  sendRateLimitResponse,
+  MASTER_IP_MAX_ATTEMPTS,
+  AUTH_WINDOW_MS,
+  AUTH_LOCK_MS,
+} from './_rate-limit.js'
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -7,10 +17,25 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method Not Allowed' })
   }
 
+  const ip = getClientIp(req)
+  const masterIpKey = `ip:${ip}:master`
+  const limitCheck = await checkRateLimit([masterIpKey])
+  if (!limitCheck.allowed) {
+    return sendRateLimitResponse(res, limitCheck.retryAfterSeconds)
+  }
+
   // Strictly require Master Key
   if (!validateMasterKey(req)) {
+    const failure = await recordFailedAttempt([
+      { key: masterIpKey, maxAttempts: MASTER_IP_MAX_ATTEMPTS, windowMs: AUTH_WINDOW_MS, lockMs: AUTH_LOCK_MS },
+    ])
+    if (failure.locked) {
+      return sendRateLimitResponse(res, failure.retryAfterSeconds)
+    }
     return res.status(403).json({ error: 'Forbidden: Admin Master Key required' })
   }
+
+  await clearRateLimit([masterIpKey])
 
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})

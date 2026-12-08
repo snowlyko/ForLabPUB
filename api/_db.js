@@ -2,35 +2,77 @@ import { createClient } from '@libsql/client'
 import bcrypt from 'bcryptjs'
 import crypto from 'crypto'
 
-const dbUrl = process.env.TURSO_DATABASE_URL || (process.env.VERCEL ? 'file:/tmp/forlab.db' : 'file:forlab.db')
-const dbAuthToken = process.env.TURSO_AUTH_TOKEN || undefined
+const dbUrl = (process.env.TURSO_DATABASE_URL || '').trim() || (process.env.VERCEL ? 'file:/tmp/forlab.db' : 'file:forlab.db')
+const dbAuthToken = (process.env.TURSO_AUTH_TOKEN || '').trim() || undefined
+
+let warnedEphemeralDb = false
+if (process.env.VERCEL && !process.env.TURSO_DATABASE_URL && !warnedEphemeralDb) {
+  warnedEphemeralDb = true
+  console.warn('[ForLab] WARNING: TURSO_DATABASE_URL is not set on Vercel. Falling back to ephemeral /tmp/forlab.db; users and rate limits will reset on cold starts.')
+}
 
 export const db = createClient({
   url: dbUrl,
   authToken: dbAuthToken,
 })
 
-// Initialize tables if they don't exist
-let isInitialized = false
+// Initialize tables if they don't exist (concurrency-safe)
+let initPromise = null
 export async function initDb() {
-  if (isInitialized) return
-  await db.execute(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      slug TEXT UNIQUE NOT NULL,
-      name TEXT,
-      pin_hash TEXT NOT NULL,
-      drive_folder_id TEXT NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-  `)
-  isInitialized = true
+  if (!initPromise) {
+    initPromise = (async () => {
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          slug TEXT UNIQUE NOT NULL,
+          name TEXT,
+          pin_hash TEXT NOT NULL,
+          drive_folder_id TEXT NOT NULL,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+      `)
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS auth_rate_limits (
+          key TEXT PRIMARY KEY,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          window_start INTEGER NOT NULL,
+          locked_until INTEGER NOT NULL DEFAULT 0
+        );
+      `)
+    })().catch((err) => {
+      initPromise = null
+      throw err
+    })
+  }
+  return initPromise
 }
 
-// Generate a signed session token for a user
-const TOKEN_SECRET = process.env.JWT_SECRET || process.env.MASTER_KEY || 'forlab-secure-secret-salt-2026'
+export function timingSafeEqualStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest()
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest()
+  return crypto.timingSafeEqual(hashA, hashB)
+}
+
+let warnedJwtFallback = false
+export function getTokenSecret() {
+  const jwtSecret = process.env.JWT_SECRET?.trim()
+  if (jwtSecret) return jwtSecret
+
+  const masterKey = process.env.MASTER_KEY?.trim()
+  if (masterKey) {
+    if (!warnedJwtFallback) {
+      warnedJwtFallback = true
+      console.warn('[ForLab] WARNING: JWT_SECRET is not set; falling back to MASTER_KEY for session signing. Set a dedicated JWT_SECRET in production.')
+    }
+    return masterKey
+  }
+
+  throw new Error('Server configuration error: JWT_SECRET (or MASTER_KEY) must be configured.')
+}
 
 export function createDropToken(slug, folderId) {
+  const secret = getTokenSecret()
   // Expire in 24 hours
   const payload = {
     slug,
@@ -38,7 +80,7 @@ export function createDropToken(slug, folderId) {
     exp: Date.now() + 24 * 60 * 60 * 1000,
   }
   const payloadStr = Buffer.from(JSON.stringify(payload)).toString('base64url')
-  const hmac = crypto.createHmac('sha256', TOKEN_SECRET).update(payloadStr).digest('base64url')
+  const hmac = crypto.createHmac('sha256', secret).update(payloadStr).digest('base64url')
   return `${payloadStr}.${hmac}`
 }
 
@@ -47,15 +89,28 @@ export function verifyDropToken(token) {
   const parts = token.split('.')
   if (parts.length !== 2) return null
 
-  const [payloadStr, signature] = parts
-  const expectedHmac = crypto.createHmac('sha256', TOKEN_SECRET).update(payloadStr).digest('base64url')
+  let secret
+  try {
+    secret = getTokenSecret()
+  } catch {
+    return null
+  }
 
-  if (signature !== expectedHmac) return null
+  const [payloadStr, signature] = parts
+  const expectedHmac = crypto.createHmac('sha256', secret).update(payloadStr).digest('base64url')
+
+  if (!timingSafeEqualStrings(signature, expectedHmac)) return null
 
   try {
     const payload = JSON.parse(Buffer.from(payloadStr, 'base64url').toString('utf8'))
-    if (!payload.exp || Date.now() > payload.exp) {
-      return null // Token expired
+    if (
+      !payload ||
+      typeof payload.slug !== 'string' ||
+      typeof payload.folderId !== 'string' ||
+      !payload.exp ||
+      Date.now() > payload.exp
+    ) {
+      return null // Token invalid or expired
     }
     return payload
   } catch {

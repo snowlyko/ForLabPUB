@@ -62,6 +62,13 @@ Inside `.env`:
 # Master passcode for admin access
 MASTER_KEY=your_admin_passcode
 
+# Secret for signing session tokens (required in production)
+JWT_SECRET=your_random_64_char_hex_secret
+
+# Persistent Turso / libSQL database (required for Vercel production)
+TURSO_DATABASE_URL=libsql://your-db-name-your-org.turso.io
+TURSO_AUTH_TOKEN=your_turso_auth_token
+
 # Google OAuth2 Credentials (sync agent)
 GOOGLE_CLIENT_ID=your_client_id.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=your_client_secret

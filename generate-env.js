@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 // Look for any .json file in the current directory that contains service account keys
 const files = fs.readdirSync(__dirname).filter(f => f.endsWith('.json') && f !== 'package.json' && f !== 'package-lock.json' && f !== '.oxlintrc.json');
@@ -23,10 +24,12 @@ try {
   }
 
   const base64PrivateKey = Buffer.from(keyData.private_key).toString('base64');
+  const generatedJwtSecret = crypto.randomBytes(32).toString('hex');
 
   const envContent = `# ForLab Environment Variables
 
-MASTER_KEY=surya2026
+MASTER_KEY=change_this_master_key
+JWT_SECRET=${generatedJwtSecret}
 
 GOOGLE_SERVICE_ACCOUNT_EMAIL=${keyData.client_email}
 GOOGLE_PRIVATE_KEY=${base64PrivateKey}

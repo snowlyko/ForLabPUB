@@ -1,14 +1,18 @@
 import { google } from 'googleapis'
 import { Readable } from 'stream'
-import { verifyDropToken } from './_db.js'
+import { verifyDropToken, timingSafeEqualStrings } from './_db.js'
 
 /**
  * Validates the master key from the x-master-key request header.
  */
 export function validateMasterKey(req) {
-  const clientKey = req.headers['x-master-key']
+  const clientKey = req.headers?.['x-master-key']
   const masterKey = process.env.MASTER_KEY
-  return !!(clientKey && masterKey && clientKey === masterKey)
+  if (typeof clientKey !== 'string' || typeof masterKey !== 'string') return false
+  const trimmedClient = clientKey.trim()
+  const trimmedMaster = masterKey.trim()
+  if (!trimmedClient || !trimmedMaster) return false
+  return timingSafeEqualStrings(trimmedClient, trimmedMaster)
 }
 
 /**
